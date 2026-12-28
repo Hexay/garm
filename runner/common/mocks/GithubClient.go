@@ -385,6 +385,65 @@ func (_c *GithubClient_GetEntityJITConfig_Call) RunAndReturn(run func(context.Co
 	return _c
 }
 
+// GetEntityRunner provides a mock function with given fields: ctx, runnerID
+func (_m *GithubClient) GetEntityRunner(ctx context.Context, runnerID int64) (*github.Runner, error) {
+	ret := _m.Called(ctx, runnerID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetEntityRunner")
+	}
+
+	var r0 *github.Runner
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, int64) (*github.Runner, error)); ok {
+		return rf(ctx, runnerID)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, int64) *github.Runner); ok {
+		r0 = rf(ctx, runnerID)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*github.Runner)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, int64) error); ok {
+		r1 = rf(ctx, runnerID)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// GithubClient_GetEntityRunner_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetEntityRunner'
+type GithubClient_GetEntityRunner_Call struct {
+	*mock.Call
+}
+
+// GetEntityRunner is a helper method to define mock.On call
+//   - ctx context.Context
+//   - runnerID int64
+func (_e *GithubClient_Expecter) GetEntityRunner(ctx interface{}, runnerID interface{}) *GithubClient_GetEntityRunner_Call {
+	return &GithubClient_GetEntityRunner_Call{Call: _e.mock.On("GetEntityRunner", ctx, runnerID)}
+}
+
+func (_c *GithubClient_GetEntityRunner_Call) Run(run func(ctx context.Context, runnerID int64)) *GithubClient_GetEntityRunner_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(int64))
+	})
+	return _c
+}
+
+func (_c *GithubClient_GetEntityRunner_Call) Return(_a0 *github.Runner, _a1 error) *GithubClient_GetEntityRunner_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *GithubClient_GetEntityRunner_Call) RunAndReturn(run func(context.Context, int64) (*github.Runner, error)) *GithubClient_GetEntityRunner_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // GetEntityRunnerGroupIDByName provides a mock function with given fields: ctx, runnerGroupName
 func (_m *GithubClient) GetEntityRunnerGroupIDByName(ctx context.Context, runnerGroupName string) (int64, error) {
 	ret := _m.Called(ctx, runnerGroupName)

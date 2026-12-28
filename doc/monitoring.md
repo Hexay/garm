@@ -258,6 +258,7 @@ The rate limit gauges are also what drives GARM's own throttling: when a credent
 | `PingHook` | Ping a webhook |
 | `ListEntityRunners` | List runners for an entity |
 | `ListEntityRunnerApplicationDownloads` | List runner application downloads |
+| `GetEntityRunner` | Get a single runner of an entity |
 | `RemoveEntityRunner` | Remove a runner from an entity |
 | `CreateEntityRegistrationToken` | Create a runner registration token |
 | `ListOrganizationRunnerGroups` | List organization runner groups |

@@ -204,6 +204,22 @@ func (g *githubClient) listGiteaInstanceRunners(ctx context.Context, opts *githu
 	return runners, resp, nil
 }
 
+func (g *githubClient) getGiteaInstanceRunner(ctx context.Context, runnerID int64) (*github.Runner, *github.Response, error) {
+	u := fmt.Sprintf("admin/actions/runners/%d", runnerID)
+
+	req, err := g.cli.NewRequest(http.MethodGet, u, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to construct request: %w", err)
+	}
+
+	runner := new(github.Runner)
+	resp, err := g.cli.Do(ctx, req, runner)
+	if err != nil {
+		return nil, resp, fmt.Errorf("request failed for %s: %w", req.URL.String(), err)
+	}
+	return runner, resp, nil
+}
+
 func (g *githubClient) removeGiteaInstanceRunner(ctx context.Context, runnerID int64) (*github.Response, error) {
 	u := fmt.Sprintf("admin/actions/runners/%d", runnerID)
 

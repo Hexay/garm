@@ -1424,7 +1424,7 @@ func (r *basePoolManager) scaleDownOnePool(ctx context.Context, pool params.Pool
 		return nil
 	}
 
-	surplus := float64(len(idleWorkers) - (pool.MinIdleRunnersAsInt() + len(r.getQueuedJobs())))
+	surplus := float64(len(idleWorkers) - (pool.MinIdleRunnersAsInt() + len(r.getQueuedJobsForPool(pool))))
 
 	if surplus <= 0 {
 		return nil
@@ -1452,6 +1452,19 @@ func (r *basePoolManager) scaleDownOnePool(ctx context.Context, pool params.Pool
 		defer locking.Unlock(instanceToDelete.Name, false)
 
 		g.Go(func() error {
+			idle, err := r.idleOnForge(instanceToDelete)
+			if err != nil {
+				slog.With(slog.Any("error", err)).WarnContext(
+					ctx, "could not check if runner is busy; skipping scale down",
+					"runner_name", instanceToDelete.Name)
+				return nil
+			}
+			if !idle {
+				slog.InfoContext(
+					ctx, "runner is busy on the forge; skipping scale down",
+					"runner_name", instanceToDelete.Name)
+				return nil
+			}
 			slog.InfoContext(
 				ctx, "scaling down idle worker from pool",
 				"runner_name", instanceToDelete.Name,

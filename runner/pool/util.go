@@ -109,6 +109,46 @@ func (r *basePoolManager) getQueuedJobs() []params.Job {
 	return ret
 }
 
+// getQueuedJobsForPool returns the queued jobs whose labels are all satisfied
+// by the pool. Any runner of this pool may still pick up one of them.
+func (r *basePoolManager) getQueuedJobsForPool(pool params.Pool) []params.Job {
+	ret := []params.Job{}
+
+	for _, job := range r.getQueuedJobs() {
+		if pool.HasRequiredLabels(job.Labels) {
+			ret = append(ret, job)
+		}
+	}
+	return ret
+}
+
+// runnerLookupTimeout bounds the lookup of a single runner on the forge.
+const runnerLookupTimeout = 30 * time.Second
+
+// idleOnForge asks the forge whether the runner is free. Our own state lags
+// behind if the in_progress webhook is late or lost, and not every forge
+// refuses to remove a busy runner. Returns an error if we can't tell.
+//
+// A runner without an agent ID can't be looked up, so we go by our own state.
+// It would otherwise never be scaled down.
+func (r *basePoolManager) idleOnForge(instance params.Instance) (bool, error) {
+	if instance.AgentID == 0 {
+		return true, nil
+	}
+
+	// Scale down of other pools must not be able to cancel this.
+	ctx, cancel := context.WithTimeout(r.ctx, runnerLookupTimeout)
+	defer cancel()
+	runner, err := r.ghcli.GetEntityRunner(ctx, instance.AgentID)
+	if err != nil {
+		return false, fmt.Errorf("error fetching runner %s: %w", instance.Name, err)
+	}
+	if runner == nil || runner.Busy == nil {
+		return false, fmt.Errorf("the forge did not report if runner %s is busy", instance.Name)
+	}
+	return !runner.GetBusy(), nil
+}
+
 // runnerGroupsMatch compares runner group names as GitHub resolves them.
 // An empty name means the default group.
 func runnerGroupsMatch(a, b string) bool {

@@ -45,9 +45,10 @@ func newGiteaTestClient(t *testing.T, entityType params.ForgeEntityType, status 
 	require.NoError(t, err)
 
 	return &githubClient{
-		org:  ghClient.Organizations,
-		repo: ghClient.Repositories,
-		cli:  ghClient,
+		ActionsService: ghClient.Actions,
+		org:            ghClient.Organizations,
+		repo:           ghClient.Repositories,
+		cli:            ghClient,
 		entity: params.ForgeEntity{
 			EntityType: entityType,
 			Owner:      "test-org",
@@ -120,6 +121,34 @@ func TestCreateGiteaEntityHookMapsStatuses(t *testing.T) {
 				require.Nil(t, ret)
 			})
 		}
+	}
+}
+
+func TestGetEntityRunnerOnGitea(t *testing.T) {
+	tests := []struct {
+		name       string
+		entityType params.ForgeEntityType
+		path       string
+	}{
+		{name: "repository", entityType: params.ForgeEntityTypeRepository, path: "GET /api/v1/repos/test-org/test-repo/actions/runners/42"},
+		{name: "organization", entityType: params.ForgeEntityTypeOrganization, path: "GET /api/v1/orgs/test-org/actions/runners/42"},
+		{name: "instance", entityType: params.ForgeEntityTypeInstance, path: "GET /api/v1/admin/actions/runners/42"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotPath string
+			g := newGiteaTestClient(t, tt.entityType, http.StatusOK, `{"id": 42, "status": "online", "busy": true}`, &gotPath)
+
+			runner, err := g.GetEntityRunner(context.Background(), 42)
+			require.NoError(t, err)
+			require.Equal(t, tt.path, gotPath)
+			require.True(t, runner.GetBusy())
+
+			g = newGiteaTestClient(t, tt.entityType, http.StatusNotFound, `{}`, &gotPath)
+			_, err = g.GetEntityRunner(context.Background(), 42)
+			require.ErrorIs(t, err, runnerErrors.ErrNotFound)
+		})
 	}
 }
 

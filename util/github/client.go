@@ -322,6 +322,40 @@ func parseError(response *github.Response, err error) error {
 	}
 }
 
+func (g *githubClient) GetEntityRunner(ctx context.Context, runnerID int64) (*github.Runner, error) {
+	var ret *github.Runner
+	var response *github.Response
+	var err error
+
+	g.recordOp("GetEntityRunner")
+	defer func() {
+		if err != nil {
+			g.recordOpFailure("GetEntityRunner")
+		}
+	}()
+
+	switch g.entity.EntityType {
+	case params.ForgeEntityTypeRepository:
+		ret, response, err = g.GetRunner(ctx, g.entity.Owner, g.entity.Name, runnerID)
+	case params.ForgeEntityTypeOrganization:
+		ret, response, err = g.GetOrganizationRunner(ctx, g.entity.Owner, runnerID)
+	case params.ForgeEntityTypeEnterprise:
+		ret, response, err = g.enterprise.GetRunner(ctx, g.entity.Owner, runnerID)
+	case params.ForgeEntityTypeInstance:
+		ret, response, err = g.getGiteaInstanceRunner(ctx, runnerID)
+	default:
+		return nil, errors.New("invalid entity type")
+	}
+	if response != nil {
+		g.recordLimits(response.Rate)
+	}
+
+	if err := parseError(response, err); err != nil {
+		return nil, fmt.Errorf("error fetching runner %d: %w", runnerID, err)
+	}
+	return ret, nil
+}
+
 func (g *githubClient) RemoveEntityRunner(ctx context.Context, runnerID int64) error {
 	var response *github.Response
 	var err error

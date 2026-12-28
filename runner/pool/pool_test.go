@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-github/v84/github"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
@@ -1018,6 +1019,220 @@ func (s *PoolStressTestSuite) TestPersistJobToDB_AllowsForwardTransitions() {
 			}
 			err = s.mgr.persistJobToDB(s.adminCtx, nextJob)
 			s.Require().NoError(err, "expected transition %s->%s to pass validation", tt.seedAction, tt.nextAction)
+		})
+	}
+}
+
+func (s *PoolStressTestSuite) createPoolWithIdleRunners(name string, tags []string, minIdle, idle uint) params.Pool {
+	pool, err := s.store.CreateEntityPool(s.adminCtx, s.entity, params.CreatePoolParams{
+		ProviderName:   "test-provider",
+		MaxRunners:     10,
+		MinIdleRunners: minIdle,
+		Image:          "test-image",
+		Flavor:         name,
+		OSType:         "linux",
+		OSArch:         "amd64",
+		Tags:           tags,
+		Enabled:        true,
+	})
+	s.Require().NoError(err)
+	cache.SetEntityPool(s.entity.ID, pool)
+
+	for i := range idle {
+		_, err := s.store.CreateInstance(s.adminCtx, pool.ID, params.CreateInstanceParams{
+			Name:         fmt.Sprintf("%s-%d", name, i),
+			OSType:       "linux",
+			OSArch:       "amd64",
+			AgentID:      int64(i) + 1,
+			Status:       commonParams.InstanceRunning,
+			RunnerStatus: params.RunnerIdle,
+		})
+		s.Require().NoError(err)
+	}
+	return pool
+}
+
+// setupForgeRunner makes the forge report the given runner on every lookup and
+// accept every removal, busy or not.
+func (s *PoolStressTestSuite) setupForgeRunner(runner *github.Runner, err error) {
+	s.ghcliMock.On("GetEntityRunner", mock.Anything, mock.Anything).Return(runner, err).Maybe()
+	s.ghcliMock.On("RemoveEntityRunner", mock.Anything, mock.Anything).Return(nil).Maybe()
+}
+
+func (s *PoolStressTestSuite) countIdleRunners(poolID string) int {
+	instances, err := s.store.ListPoolInstances(s.adminCtx, poolID, false)
+	s.Require().NoError(err)
+	idle := 0
+	for _, inst := range instances {
+		if inst.Status == commonParams.InstanceRunning && inst.RunnerStatus == params.RunnerIdle {
+			idle++
+		}
+	}
+	return idle
+}
+
+// TestScaleDownCountsOnlyJobsThePoolCanRun verifies that queued jobs keep idle
+// runners alive only in pools that satisfy the labels of those jobs.
+func (s *PoolStressTestSuite) TestScaleDownCountsOnlyJobsThePoolCanRun() {
+	s.setupForgeRunner(&github.Runner{Busy: github.Ptr(false)}, nil)
+	cpuJob := []string{"self-hosted", "linux", "x64"}
+	gpuJob := []string{"self-hosted", "gpu"}
+
+	tests := []struct {
+		name         string
+		minIdle      uint
+		jobLabels    [][]string
+		jobStatus    params.JobStatus
+		expectedIdle int
+	}{
+		{name: "no jobs", expectedIdle: 0},
+		{name: "jobs for another pool", jobLabels: [][]string{cpuJob, cpuJob, cpuJob, cpuJob}, expectedIdle: 0},
+		{name: "jobs for another pool leave min idle runners", minIdle: 2, jobLabels: [][]string{cpuJob, cpuJob, cpuJob, cpuJob}, expectedIdle: 2},
+		{name: "jobs for this pool", jobLabels: [][]string{gpuJob, gpuJob, gpuJob, gpuJob}, expectedIdle: 4},
+		{name: "jobs for this pool are added to min idle runners", minIdle: 1, jobLabels: [][]string{gpuJob, gpuJob}, expectedIdle: 3},
+		{name: "jobs for both pools", jobLabels: [][]string{cpuJob, gpuJob, cpuJob}, expectedIdle: 1},
+		{name: "label order and case do not matter", jobLabels: [][]string{{"GPU", "Self-Hosted"}}, expectedIdle: 1},
+		{name: "a job may ask for some of the labels", jobLabels: [][]string{{"self-hosted"}}, expectedIdle: 1},
+		{name: "all labels of a job must match", jobLabels: [][]string{{"self-hosted", "gpu", "x64"}}, expectedIdle: 0},
+		{name: "running jobs do not count", jobLabels: [][]string{gpuJob, gpuJob}, jobStatus: params.JobStatusInProgress, expectedIdle: 0},
+	}
+
+	for i, tt := range tests {
+		s.Run(tt.name, func() {
+			pool := s.createPoolWithIdleRunners(fmt.Sprintf("gpu-%d", i), []string{"self-hosted", "gpu"}, tt.minIdle, 4)
+
+			status := tt.jobStatus
+			if status == "" {
+				status = params.JobStatusQueued
+			}
+			s.mgr.jobs = make(map[int64]params.Job)
+			for id, labels := range tt.jobLabels {
+				s.mgr.jobs[int64(id)] = params.Job{ID: int64(id), Status: string(status), Labels: labels}
+			}
+
+			// Each pass removes half of the surplus.
+			for range 4 {
+				s.Require().NoError(s.mgr.scaleDownOnePool(s.adminCtx, pool))
+			}
+			s.Equal(tt.expectedIdle, s.countIdleRunners(pool.ID))
+		})
+	}
+}
+
+// TestScaleDownKeepsRunnersInAllMatchingPools verifies that a queued job
+// protects a runner in every pool that could run it. We can't know which one
+// the forge will pick.
+func (s *PoolStressTestSuite) TestScaleDownKeepsRunnersInAllMatchingPools() {
+	s.setupForgeRunner(&github.Runner{Busy: github.Ptr(false)}, nil)
+	tags := []string{"self-hosted", "gpu"}
+	first := s.createPoolWithIdleRunners("first", tags, 0, 3)
+	second := s.createPoolWithIdleRunners("second", tags, 0, 3)
+	other := s.createPoolWithIdleRunners("other", []string{"self-hosted", "arm64"}, 0, 3)
+	s.mgr.jobs[1] = params.Job{ID: 1, Status: string(params.JobStatusQueued), Labels: tags}
+
+	for range 4 {
+		s.Require().NoError(s.mgr.scaleDown())
+	}
+
+	s.Equal(1, s.countIdleRunners(first.ID))
+	s.Equal(1, s.countIdleRunners(second.ID))
+	s.Equal(0, s.countIdleRunners(other.ID))
+}
+
+// TestScaleDownSkipsRunnersBusyOnForge covers a runner that is idle in our
+// database but already runs a job, on a forge that would let us remove it.
+func (s *PoolStressTestSuite) TestScaleDownSkipsRunnersBusyOnForge() {
+	pool := s.createPoolWithIdleRunners("gpu", []string{"self-hosted", "gpu"}, 0, 4)
+	s.ghcliMock.On("GetEntityRunner", mock.Anything, int64(1)).Return(&github.Runner{Busy: github.Ptr(true)}, nil)
+	s.setupForgeRunner(&github.Runner{Busy: github.Ptr(false)}, nil)
+
+	for range 4 {
+		s.Require().NoError(s.mgr.scaleDownOnePool(s.adminCtx, pool))
+	}
+
+	s.Less(s.countIdleRunners(pool.ID), 4, "runners that are really idle should go")
+	busy, err := s.store.GetInstance(s.adminCtx, "gpu-0")
+	s.Require().NoError(err)
+	s.Equal(commonParams.InstanceRunning, busy.Status)
+	s.ghcliMock.AssertNotCalled(s.T(), "RemoveEntityRunner", mock.Anything, int64(1))
+}
+
+// TestScaleDownRemovesRunnersWithoutAgentID verifies that runners we can't look
+// up on the forge don't stay around forever.
+func (s *PoolStressTestSuite) TestScaleDownRemovesRunnersWithoutAgentID() {
+	pool := s.createPoolWithIdleRunners("no-id", []string{"self-hosted", "gpu"}, 0, 0)
+	for i := range 2 {
+		_, err := s.store.CreateInstance(s.adminCtx, pool.ID, params.CreateInstanceParams{
+			Name:         fmt.Sprintf("no-id-%d", i),
+			OSType:       "linux",
+			OSArch:       "amd64",
+			Status:       commonParams.InstanceRunning,
+			RunnerStatus: params.RunnerIdle,
+		})
+		s.Require().NoError(err)
+	}
+
+	for range 2 {
+		s.Require().NoError(s.mgr.scaleDownOnePool(s.adminCtx, pool))
+	}
+	s.Equal(0, s.countIdleRunners(pool.ID))
+}
+
+// TestScaleDownIsNotStoppedByAnotherPool verifies that an error in one pool
+// doesn't cancel the lookups of the others.
+func (s *PoolStressTestSuite) TestScaleDownIsNotStoppedByAnotherPool() {
+	failing := s.createPoolWithIdleRunners("failing", []string{"self-hosted", "arm64"}, 0, 0)
+	_, err := s.store.CreateInstance(s.adminCtx, failing.ID, params.CreateInstanceParams{
+		Name:         "failing-0",
+		OSType:       "linux",
+		OSArch:       "amd64",
+		AgentID:      100,
+		Status:       commonParams.InstanceRunning,
+		RunnerStatus: params.RunnerIdle,
+	})
+	s.Require().NoError(err)
+	healthy := s.createPoolWithIdleRunners("healthy", []string{"self-hosted", "gpu"}, 0, 1)
+
+	idle := &github.Runner{Busy: github.Ptr(false)}
+	s.ghcliMock.On("GetEntityRunner", mock.Anything, int64(100)).Return(idle, nil)
+	s.ghcliMock.On("RemoveEntityRunner", mock.Anything, int64(100)).Return(runnerErrors.ErrBadRequest)
+	s.ghcliMock.On("GetEntityRunner", mock.Anything, int64(1)).Return(
+		func(ctx context.Context, _ int64) (*github.Runner, error) {
+			// Still waiting for the forge when the other pool fails.
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+				return idle, nil
+			}
+		})
+	s.ghcliMock.On("RemoveEntityRunner", mock.Anything, int64(1)).Return(nil).Maybe()
+
+	s.Require().Error(s.mgr.scaleDown())
+	s.Equal(1, s.countIdleRunners(failing.ID))
+	s.Equal(0, s.countIdleRunners(healthy.ID))
+}
+
+// TestScaleDownSkipsRunnersOfUnknownState verifies that a runner stays if we
+// can't tell whether it is busy.
+func (s *PoolStressTestSuite) TestScaleDownSkipsRunnersOfUnknownState() {
+	tests := []struct {
+		name   string
+		runner *github.Runner
+		err    error
+	}{
+		{name: "lookup fails", err: runnerErrors.ErrNotFound},
+		{name: "busy flag missing", runner: &github.Runner{}},
+	}
+
+	for i, tt := range tests {
+		s.Run(tt.name, func() {
+			s.ghcliMock.ExpectedCalls = nil
+			s.setupForgeRunner(tt.runner, tt.err)
+			pool := s.createPoolWithIdleRunners(fmt.Sprintf("unknown-%d", i), []string{"self-hosted", "gpu"}, 0, 2)
+
+			s.Require().NoError(s.mgr.scaleDownOnePool(s.adminCtx, pool))
+			s.Equal(2, s.countIdleRunners(pool.ID))
 		})
 	}
 }
