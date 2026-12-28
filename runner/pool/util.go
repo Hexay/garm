@@ -16,6 +16,7 @@ package pool
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -32,6 +33,10 @@ import (
 	"github.com/cloudbase/garm/database/watcher"
 	"github.com/cloudbase/garm/params"
 )
+
+// missingRunnersTimeout bounds all lookups of missing runners in one cleanup.
+// Those we don't get to are kept until the next one.
+const missingRunnersTimeout = 2 * time.Minute
 
 func instanceInList(instanceName string, instances []commonParams.ProviderInstance) (commonParams.ProviderInstance, bool) {
 	for _, val := range instances {
@@ -240,6 +245,7 @@ func (r *basePoolManager) listRunnersWithPagination() ([]forgeRunner, error) {
 	// from page n-1 to page n. In situations such as that, we end up with a list of runners
 	// that does not contain the runner that swapped pages while we were paginating.
 	// Sadly, the GitHub API does not allow listing more than 100 runners per page.
+	// See runnersGoneFromForge.
 	for {
 		runners, ghResp, err := r.ghcli.ListEntityRunners(r.ctx, &opts)
 		if err != nil {
@@ -273,6 +279,72 @@ func (r *basePoolManager) listRunnersWithPagination() ([]forgeRunner, error) {
 	}
 
 	return ret, nil
+}
+
+// forgeRunnerID returns the ID of the runner on the forge, or 0 if we never
+// learned it. The job knows it even if the runner didn't report it.
+func forgeRunnerID(instance params.Instance) int64 {
+	if instance.AgentID == 0 && instance.Job != nil {
+		return instance.Job.GithubRunnerID
+	}
+	return instance.AgentID
+}
+
+// runnersGoneFromForge looks up the runners that are missing from the forge
+// list one by one and returns the names of those that don't exist any more. The
+// list alone is no proof, because runners can change pages while it is read.
+// Runners we can't be sure about, for any reason, are not returned.
+func (r *basePoolManager) runnersGoneFromForge(dbInstances []params.Instance, listed map[string]struct{}) map[string]struct{} {
+	missing := map[string]int64{}
+	for _, instance := range dbInstances {
+		if _, ok := listed[instance.Name]; ok || instance.ScaleSetID != 0 || forgeRunnerID(instance) == 0 {
+			continue
+		}
+		switch instance.Status {
+		case commonParams.InstancePendingCreate, commonParams.InstancePendingDelete,
+			commonParams.InstancePendingForceDelete, commonParams.InstanceDeleting:
+			continue
+		}
+		missing[instance.Name] = forgeRunnerID(instance)
+	}
+
+	ctx, cancel := context.WithTimeout(r.ctx, missingRunnersTimeout)
+	defer cancel()
+	gone := map[string]struct{}{}
+	// The random order of the map makes sure that every runner gets its turn,
+	// even if we run out of time in each cleanup.
+	for name, runnerID := range missing {
+		_, err := r.ghcli.GetEntityRunner(ctx, runnerID)
+		switch {
+		case errors.Is(err, runnerErrors.ErrNotFound):
+			gone[name] = struct{}{}
+		case err != nil:
+			slog.WarnContext(
+				r.ctx, "failed to look up runner missing from the forge list; keeping it for now",
+				"runner_name", name, "error", err)
+		default:
+			slog.DebugContext(
+				r.ctx, "runner is missing from the forge list, but still exists",
+				"runner_name", name)
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	if len(gone) == 0 {
+		return nil
+	}
+
+	// Forges also answer 404 if we lost access to the repository or
+	// organization. Make sure that we still have it after the last lookup.
+	opts := github.ListRunnersOptions{ListOptions: github.ListOptions{PerPage: 1}}
+	if _, _, err := r.ghcli.ListEntityRunners(r.ctx, &opts); err != nil {
+		slog.WarnContext(
+			r.ctx, "failed to verify access to the forge; keeping missing runners for now",
+			"count", len(gone), "error", err)
+		return nil
+	}
+	return gone
 }
 
 func (r *basePoolManager) listRunnersWithScaleSetAPI() ([]forgeRunner, error) {

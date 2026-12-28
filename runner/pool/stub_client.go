@@ -55,6 +55,10 @@ func (s *stubGithubClient) ListEntityRunnerApplicationDownloads(_ context.Contex
 	return nil, nil, s.err
 }
 
+func (s *stubGithubClient) GetEntityRunner(_ context.Context, _ int64) (*github.Runner, error) {
+	return nil, s.err
+}
+
 func (s *stubGithubClient) RemoveEntityRunner(_ context.Context, _ int64) error {
 	return s.err
 }

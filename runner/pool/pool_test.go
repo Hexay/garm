@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-github/v84/github"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
@@ -410,7 +411,10 @@ func (s *PoolStressTestSuite) TestCleanupOrphanedProviderRunners() {
 	_, err = s.store.ForceUpdateInstance(s.adminCtx, "activated", params.UpdateInstanceParams{RunnerStatus: params.RunnerActive})
 	s.Require().NoError(err)
 
-	// The timed out JIT runner is removed from the forge as well.
+	// The timed out JIT runner is removed from the forge as well. It is the only
+	// one with a known ID, so the only one that is looked up.
+	s.ghcliMock.On("GetEntityRunner", mock.Anything, int64(42)).Return(nil, runnerErrors.ErrNotFound).Once()
+	s.ghcliMock.On("ListEntityRunners", mock.Anything, mock.Anything).Return(&github.Runners{}, &github.Response{}, nil).Once()
 	s.ghcliMock.On("RemoveEntityRunner", mock.Anything, int64(42)).Return(nil).Once()
 
 	runners := []forgeRunner{

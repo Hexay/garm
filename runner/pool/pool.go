@@ -743,15 +743,18 @@ func (r *basePoolManager) updateTools() error {
 // update while missing or offline on the forge.
 //
 // The database snapshot must be taken before the forge is listed. A runner that
-// is idle or active in the snapshot had already registered, so if the later
-// forge list lacks it, the forge really did remove it. Listing the forge first
-// leaves a window in which a runner that registers in between is wrongly reaped.
+// is idle or active in the snapshot had already registered. Listing the forge
+// first leaves a window in which a runner that registers in between is wrongly
+// reaped. A runner that the later forge list lacks is looked up by its ID, and
+// kept unless the forge says that it doesn't exist. See runnersGoneFromForge.
 //
 // Each row is read again under its lock before anything is written. It may have
 // moved on while the forge was being listed.
 func (r *basePoolManager) cleanupOrphanedProviderRunners(dbInstances []params.Instance, runners []forgeRunner) error {
 	runnersByName := map[string]forgeRunner{}
+	listed := map[string]struct{}{}
 	for _, run := range runners {
+		listed[run.Name] = struct{}{}
 		if !isManagedRunner(labelsFromRunner(run), r.controllerInfo.ControllerID.String()) {
 			slog.DebugContext(
 				r.ctx, "runner is not managed by a pool we manage",
@@ -760,6 +763,8 @@ func (r *basePoolManager) cleanupOrphanedProviderRunners(dbInstances []params.In
 		}
 		runnersByName[run.Name] = run
 	}
+	// Done before we take any instance locks, as it can take a while.
+	gone := r.runnersGoneFromForge(dbInstances, listed)
 
 	for _, instance := range dbInstances {
 		if instance.ScaleSetID != 0 {
@@ -796,6 +801,13 @@ func (r *basePoolManager) cleanupOrphanedProviderRunners(dbInstances []params.In
 		case commonParams.InstancePendingCreate, commonParams.InstancePendingDelete,
 			commonParams.InstancePendingForceDelete, commonParams.InstanceDeleting:
 			// Moved on since the snapshot. Nothing for us to do.
+			continue
+		}
+
+		_, isListed := listed[instance.Name]
+		_, isGone := gone[instance.Name]
+		if !isListed && !isGone && forgeRunnerID(current) != 0 {
+			// Missing from the list, but not known to be gone.
 			continue
 		}
 

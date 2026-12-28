@@ -199,15 +199,15 @@ func (g *githubClient) ListEntityRunners(ctx context.Context, opts *github.ListR
 		}
 	}()
 
-	switch g.entity.EntityType {
-	case params.ForgeEntityTypeRepository:
+	switch {
+	case g.entity.Credentials.ForgeType == params.GiteaEndpointType:
+		ret, response, err = g.listGiteaRunners(ctx, opts)
+	case g.entity.EntityType == params.ForgeEntityTypeRepository:
 		ret, response, err = g.ListRunners(ctx, g.entity.Owner, g.entity.Name, opts)
-	case params.ForgeEntityTypeOrganization:
+	case g.entity.EntityType == params.ForgeEntityTypeOrganization:
 		ret, response, err = g.ListOrganizationRunners(ctx, g.entity.Owner, opts)
-	case params.ForgeEntityTypeEnterprise:
+	case g.entity.EntityType == params.ForgeEntityTypeEnterprise:
 		ret, response, err = g.enterprise.ListRunners(ctx, g.entity.Owner, opts)
-	case params.ForgeEntityTypeInstance:
-		ret, response, err = g.listGiteaInstanceRunners(ctx, opts)
 	default:
 		return nil, nil, errors.New("invalid entity type")
 	}
@@ -269,6 +269,15 @@ func (g *githubClient) GetWorkflowJobByID(ctx context.Context, owner, repo strin
 	return ret, response, err
 }
 
+// isForgeNotFound is stricter than parseError, for callers that remove
+// instances based on the answer. It wants a 404 with the JSON message that
+// GitHub and Gitea send, and not for example the error page of a proxy.
+func isForgeNotFound(err error) bool {
+	errResp := &github.ErrorResponse{}
+	return errors.As(err, &errResp) && errResp.Response != nil &&
+		errResp.Response.StatusCode == http.StatusNotFound && errResp.Message != ""
+}
+
 func parseError(response *github.Response, err error) error {
 	// Some wrappers have no response to pass along; a nil error is then the
 	// only sign of success.
@@ -320,6 +329,43 @@ func parseError(response *github.Response, err error) error {
 		}
 		return errors.New("unknown error")
 	}
+}
+
+func (g *githubClient) GetEntityRunner(ctx context.Context, runnerID int64) (*github.Runner, error) {
+	var ret *github.Runner
+	var response *github.Response
+	var err error
+
+	g.recordOp("GetEntityRunner")
+	defer func() {
+		if err != nil {
+			g.recordOpFailure("GetEntityRunner")
+		}
+	}()
+
+	switch g.entity.EntityType {
+	case params.ForgeEntityTypeRepository:
+		ret, response, err = g.GetRunner(ctx, g.entity.Owner, g.entity.Name, runnerID)
+	case params.ForgeEntityTypeOrganization:
+		ret, response, err = g.GetOrganizationRunner(ctx, g.entity.Owner, runnerID)
+	case params.ForgeEntityTypeEnterprise:
+		ret, response, err = g.enterprise.GetRunner(ctx, g.entity.Owner, runnerID)
+	case params.ForgeEntityTypeInstance:
+		ret, response, err = g.getGiteaInstanceRunner(ctx, runnerID)
+	default:
+		return nil, errors.New("invalid entity type")
+	}
+	if response != nil {
+		g.recordLimits(response.Rate)
+	}
+
+	if errors.Is(parseError(response, err), runnerErrors.ErrNotFound) && !isForgeNotFound(err) {
+		return nil, fmt.Errorf("error fetching runner %d: %s", runnerID, err)
+	}
+	if err := parseError(response, err); err != nil {
+		return nil, fmt.Errorf("error fetching runner %d: %w", runnerID, err)
+	}
+	return ret, nil
 }
 
 func (g *githubClient) RemoveEntityRunner(ctx context.Context, runnerID int64) error {

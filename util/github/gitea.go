@@ -185,11 +185,27 @@ func (g *githubClient) createGiteaInstanceRegistrationToken(ctx context.Context)
 	return token, resp, nil
 }
 
-func (g *githubClient) listGiteaInstanceRunners(ctx context.Context, opts *github.ListRunnersOptions) (*github.Runners, *github.Response, error) {
-	u := "admin/actions/runners"
-	if opts != nil {
-		u = fmt.Sprintf("%s?page=%d&limit=%d", u, opts.Page, opts.PerPage)
+// giteaMaxRunnerPages keeps a broken server from sending us from page to page
+// forever.
+const giteaMaxRunnerPages = 1000
+
+// listGiteaRunners returns one page of runners. go-github can't be used for
+// this: Gitea wants "limit" instead of "per_page", and sends the total count
+// but no Link header, so we have to set NextPage.
+func (g *githubClient) listGiteaRunners(ctx context.Context, opts *github.ListRunnersOptions) (*github.Runners, *github.Response, error) {
+	var u string
+	switch g.entity.EntityType {
+	case params.ForgeEntityTypeRepository:
+		u = fmt.Sprintf("repos/%v/%v/actions/runners", g.entity.Owner, g.entity.Name)
+	case params.ForgeEntityTypeOrganization:
+		u = fmt.Sprintf("orgs/%v/actions/runners", g.entity.Owner)
+	case params.ForgeEntityTypeInstance:
+		u = "admin/actions/runners"
+	default:
+		return nil, nil, errors.New("invalid entity type")
 	}
+	page := max(opts.Page, 1)
+	u = fmt.Sprintf("%s?page=%d&limit=%d", u, page, opts.PerPage)
 
 	req, err := g.cli.NewRequest(http.MethodGet, u, nil)
 	if err != nil {
@@ -201,7 +217,36 @@ func (g *githubClient) listGiteaInstanceRunners(ctx context.Context, opts *githu
 	if err != nil {
 		return nil, resp, fmt.Errorf("request failed for %s: %w", req.URL.String(), err)
 	}
+	if runners.Runners == nil || runners.TotalCount < len(runners.Runners) {
+		return nil, resp, fmt.Errorf("unexpected runner list from %s", req.URL.String())
+	}
+
+	resp.NextPage = 0
+	// The server may use a lower limit than we asked for, so go by the number
+	// of runners on this page. The last page can be followed by an empty one.
+	if len(runners.Runners) > 0 && page*len(runners.Runners) < runners.TotalCount {
+		if page >= giteaMaxRunnerPages {
+			return nil, resp, fmt.Errorf("runner list has more than %d pages", giteaMaxRunnerPages)
+		}
+		resp.NextPage = page + 1
+	}
 	return runners, resp, nil
+}
+
+func (g *githubClient) getGiteaInstanceRunner(ctx context.Context, runnerID int64) (*github.Runner, *github.Response, error) {
+	u := fmt.Sprintf("admin/actions/runners/%d", runnerID)
+
+	req, err := g.cli.NewRequest(http.MethodGet, u, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to construct request: %w", err)
+	}
+
+	runner := new(github.Runner)
+	resp, err := g.cli.Do(ctx, req, runner)
+	if err != nil {
+		return nil, resp, fmt.Errorf("request failed for %s: %w", req.URL.String(), err)
+	}
+	return runner, resp, nil
 }
 
 func (g *githubClient) removeGiteaInstanceRunner(ctx context.Context, runnerID int64) (*github.Response, error) {

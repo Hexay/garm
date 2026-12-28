@@ -32,6 +32,7 @@ type GithubEntityOperations interface {
 	PingEntityHook(ctx context.Context, id int64) (ret *github.Response, err error)
 	ListEntityRunners(ctx context.Context, opts *github.ListRunnersOptions) (*github.Runners, *github.Response, error)
 	ListEntityRunnerApplicationDownloads(ctx context.Context) ([]*github.RunnerApplicationDownload, *github.Response, error)
+	GetEntityRunner(ctx context.Context, runnerID int64) (*github.Runner, error)
 	RemoveEntityRunner(ctx context.Context, runnerID int64) error
 	RateLimit(ctx context.Context) (*github.RateLimits, error)
 	CreateEntityRegistrationToken(ctx context.Context) (*github.RegistrationToken, *github.Response, error)
